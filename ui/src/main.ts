@@ -17,7 +17,7 @@ class ScreenshotUI {
   nextTaskId = 0;
 
   initialize() {
-    this.worker = new Worker("webworker.ts");
+    this.worker = new Worker("webworker.ts", { name: "screenshot-basic" });
     this.worker.onmessage = (e) => {
       const { taskId, type, payload } = e.data;
 

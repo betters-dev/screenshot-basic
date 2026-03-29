@@ -20,10 +20,10 @@
   // We look for "new Worker('webworker.ts')" and replace it with a blob-based one
   const workerBlobCode = `(() => {
         const __workerBlob = new Blob([${JSON.stringify(workerCode)}], { type: 'application/javascript' });
-        return new Worker(URL.createObjectURL(__workerBlob));
+        return new Worker(URL.createObjectURL(__workerBlob), { name: "screenshot-basic" });
     })()`.trim();
 
-  javaScriptCode = javaScriptCode.replace(/new Worker\(['"]webworker\.ts['"]\)/, () => workerBlobCode);
+  javaScriptCode = javaScriptCode.replace(/new Worker\(['"]webworker\.ts['"],\s*{[^}]*}\)/, () => workerBlobCode);
 
   const transformedResponse = new HTMLRewriter()
     .on("script[src]", {
