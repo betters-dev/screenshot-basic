@@ -2,11 +2,11 @@
   "compilerOptions": {
     "outDir": "./",
     "noImplicitAny": false,
-    "module": "es6",
-    "moduleResolution": "node",
+    "module": "esnext",
+    "moduleResolution": "bundler",
     "target": "es6",
     "allowJs": true,
-    "lib": ["es2016", "dom", "webworker"]
+    "lib": ["es2017", "dom", "webworker"]
   },
   "include": ["./**/*"],
   "exclude": []

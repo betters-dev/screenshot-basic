@@ -11,7 +11,6 @@ interface ScreenshotRequest {
 }
 
 class ScreenshotUI {
-  canvas!: HTMLCanvasElement;
   worker!: Worker;
   pendingTasks = new Map<string, (result: unknown) => void>();
   nextTaskId = 0;
@@ -28,18 +27,10 @@ class ScreenshotUI {
       }
     };
 
-    this.canvas = document.createElement("canvas");
-    this.canvas.width = window.innerWidth;
-    this.canvas.height = window.innerHeight;
-
-    const offscreen = this.canvas.transferControlToOffscreen();
-    this.worker.postMessage(
-      {
-        type: "init",
-        payload: { canvas: offscreen },
-      },
-      [offscreen],
-    );
+    this.worker.postMessage({
+      type: "init",
+      payload: { width: window.innerWidth, height: window.innerHeight },
+    });
 
     window.addEventListener("message", (event) => {
       if (event.data?.request) {
@@ -72,18 +63,10 @@ class ScreenshotUI {
 
   async handleVideoRequest(request: ScreenshotRequest) {
     const taskId = `${this.nextTaskId++}`;
-    const duration = request.duration || 5000;
 
     await new Promise((resolve) => {
       this.pendingTasks.set(taskId, resolve);
-      this.worker.postMessage({ type: "start_video", payload: { taskId } });
-
-      setTimeout(() => {
-        this.worker.postMessage({
-          type: "stop_video",
-          payload: { taskId, request: { ...request, taskId } },
-        });
-      }, duration);
+      this.worker.postMessage({ type: "start_video", payload: { ...request, taskId } });
     });
   }
 }

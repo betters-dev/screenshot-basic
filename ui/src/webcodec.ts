@@ -5,7 +5,8 @@ export interface MuxerOptions {
 }
 
 export class WebCodecMuxer {
-  private chunks: Uint8Array[] = [];
+  readonly filename = 'video.webm';
+  private chunks: Uint8Array<ArrayBuffer>[] = [];
   private options: MuxerOptions;
   private isHeaderWritten = false;
   private lastTimestamp = 0;
@@ -14,10 +15,11 @@ export class WebCodecMuxer {
     this.options = { codec: 'vp9', ...options };
   }
 
+  // A size whose value bits are all ones means "unknown size" in EBML, so each width stops one short.
   private writeVint(value: number): Uint8Array {
-    if (value < 128) return new Uint8Array([value | 0x80]);
-    if (value < 16384) return new Uint8Array([(value >> 8) | 0x40, value & 0xff]);
-    if (value < 2097152) return new Uint8Array([(value >> 16) | 0x20, (value >> 8) & 0xff, value & 0xff]);
+    if (value < 127) return new Uint8Array([value | 0x80]);
+    if (value < 16383) return new Uint8Array([(value >> 8) | 0x40, value & 0xff]);
+    if (value < 2097151) return new Uint8Array([(value >> 16) | 0x20, (value >> 8) & 0xff, value & 0xff]);
     return new Uint8Array([(value >> 24) | 0x10, (value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff]);
   }
 
@@ -28,7 +30,7 @@ export class WebCodecMuxer {
     return new Uint8Array(buffer);
   }
 
-  private createElement(id: number[], data: Uint8Array | number[]): Uint8Array {
+  private createElement(id: number[], data: Uint8Array | number[]): Uint8Array<ArrayBuffer> {
     const dataBytes = data instanceof Uint8Array ? data : new Uint8Array(data);
     const sizeBytes = this.writeVint(dataBytes.length);
     const element = new Uint8Array(id.length + sizeBytes.length + dataBytes.length);
@@ -80,29 +82,23 @@ export class WebCodecMuxer {
 
     this.lastTimestamp = Math.max(this.lastTimestamp, chunk.timestamp);
 
-    const data = new Uint8Array(chunk.byteLength);
-    chunk.copyTo(data);
-
-    const trackNumber = 1;
     const timecode = Math.floor(chunk.timestamp / 1000); // Absolute time in ms
     const flags = chunk.type === 'key' ? 0x80 : 0x00;
 
-    const trackNumVint = this.writeVint(trackNumber);
-    const simpleBlockHeader = new Uint8Array(trackNumVint.length + 3);
-    simpleBlockHeader.set(trackNumVint, 0);
+    const clusterTimecode = this.createElement([0xE7], [(timecode >>> 24) & 0xff, (timecode >>> 16) & 0xff, (timecode >>> 8) & 0xff, timecode & 0xff]);
+    const simpleBlockHeader = [0xA3, ...this.writeVint(4 + chunk.byteLength), ...this.writeVint(1), 0x00, 0x00, flags];
+    const clusterBodySize = clusterTimecode.length + simpleBlockHeader.length + chunk.byteLength;
+    const clusterHeader = [0x1F, 0x43, 0xB6, 0x75, ...this.writeVint(clusterBodySize)];
 
-    simpleBlockHeader[trackNumVint.length] = 0x00;
-    simpleBlockHeader[trackNumVint.length + 1] = 0x00;
-    simpleBlockHeader[trackNumVint.length + 2] = flags;
-
-    const simpleBlockData = new Uint8Array(simpleBlockHeader.length + data.length);
-    simpleBlockData.set(simpleBlockHeader, 0);
-    simpleBlockData.set(data, simpleBlockHeader.length);
-
-    const simpleBlock = this.createElement([0xA3], simpleBlockData);
-
-    const clusterTimecode = this.createElement([0xE7], [(timecode >> 8) & 0xff, timecode & 0xff]);
-    const cluster = this.createElement([0x1F, 0x43, 0xB6, 0x75], new Uint8Array([...clusterTimecode, ...simpleBlock]));
+    const cluster = new Uint8Array(clusterHeader.length + clusterBodySize);
+    let offset = 0;
+    cluster.set(clusterHeader, offset);
+    offset += clusterHeader.length;
+    cluster.set(clusterTimecode, offset);
+    offset += clusterTimecode.length;
+    cluster.set(simpleBlockHeader, offset);
+    offset += simpleBlockHeader.length;
+    chunk.copyTo(cluster.subarray(offset));
 
     this.chunks.push(cluster);
   }

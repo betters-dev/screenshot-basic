@@ -20,15 +20,15 @@ The screenshot capture process is heavily optimized to ensure minimal impact on 
 
 **🎨 Rendering & Pipeline**
 
-- **On-Demand Rendering:** The WebGL context now only executes draw calls when a screenshot is actively requested. This completely eliminates idle GPU/CPU overhead, returning precious frame budget back to the game.
-- **Robust Request Queuing:** Rapid, concurrent screenshot requests are now safely queued and processed sequentially (one per frame). This guarantees zero data loss and prevents race conditions during burst captures.
-- **Video Recording:** High-performance video capture support (WebM/VP9) at 30 FPS, allowing for short gameplay clips to be recorded and uploaded directly to remote endpoints.
+- **On-Demand Rendering:** The WebGL context is opened by the first screenshot or video and draws only while capturing. After about 10 seconds without work its canvas shrinks to 1x1, which frees the full-screen buffers. The context itself stays open, so the next capture reuses it.
+- **Robust Request Queuing:** Rapid, concurrent screenshot requests are safely queued and captured one per frame. Up to 4 screenshots are encoded and uploaded at the same time, so one slow upload does not delay the next screenshot, and a failed upload never blocks later requests.
+- **Video Recording:** High-performance video capture support (MP4/H.264 or WebM) at 30 FPS, allowing for short gameplay clips to be recorded and uploaded directly to remote endpoints. By default it picks the encoder that costs the player the least: H.264 on the GPU, or VP8 when the GPU has no encoder. Frames are downscaled on the GPU, and the encoder drops frames instead of queueing them when it falls behind.
 
 **⚡ Threading & Memory Optimization**
 
 - **Off-Main-Thread Processing:** All heavy image operations—including WebGL rendering, compression, encoding, and Base64 conversion—are now entirely offloaded to a dedicated Web Worker. This ensures the main UI thread remains buttery smooth during captures.
-- **Zero-Copy Canvas:** The UI's rendering control is transferred directly to the Web Worker via `OffscreenCanvas`. This allows the worker to capture and process frames directly from the GPU, completely bypassing the main thread's memory space.
-- **Buffer Recycling:** The worker utilizes a persistent `ArrayBuffer` pool for `readPixels` operations. By recycling these buffers instead of reallocating them, we ensure instantaneous data handling even for massive 4K captures without triggering Garbage Collection (GC) spikes.
+- **Worker-Owned Canvas:** The capture canvas is an `OffscreenCanvas` created inside the Web Worker. The worker captures and processes frames directly from the GPU, completely bypassing the main thread and the page compositor.
+- **No Pixel Readback:** Screenshots are encoded straight from the WebGL canvas with `convertToBlob`, with no `readPixels`, `ImageData`, or `putImageData` round trip through JavaScript memory. Optional `maxWidth` / `maxHeight` downscale the image before encoding, which cuts encode time and upload size.
 
 ## Installation
 
@@ -50,6 +50,20 @@ bun run build
 
 ### Client
 
+#### Limits
+
+These keep a script that calls too often, or a slow connection, from filling up the player's memory. Over a limit, the callback receives `nil` right away.
+
+| Limit                                         | Value                              |
+|:----------------------------------------------|:-----------------------------------|
+| Screenshots being encoded or uploaded at once | 4                                  |
+| Screenshots waiting behind those              | 16                                 |
+| Videos recording at once                      | 2                                  |
+| Video duration                                | 5 minutes, longer clips are cut    |
+| Upload time                                   | 2 minutes, then it counts as failed |
+
+For repeated screenshots, request the next one from the callback of the previous one.
+
 #### requestScreenshot(options?: any, cb: (result: string) => void)
 
 Takes a screenshot and passes the data URI to a callback. Please don't send this through _any_ server events.
@@ -63,7 +77,7 @@ sequenceDiagram
     Lua->>NUI: SendNUIMessage({ request })
     NUI->>Worker: postMessage({ request })
     Worker->>Worker: Render Screen to RT
-    Worker->>Worker: Read Pixels
+    Worker->>Worker: Snapshot Canvas
     Worker->>Worker: Image Compression
     Worker->>Worker: FileReader (Base64)
     Worker-->>NUI: postMessage({ dataURI })
@@ -79,7 +93,9 @@ Arguments:
 | `options.encoding` | `string`   | -        | `'jpg'` | The target image encoding (`'png'`, `'jpg'`, or `'webp'`). |
 | `options.quality`  | `number`   | -        | `0.92`  | The quality for lossy encoders (0.0 to 1.0).               |
 | `options.headers`  | `object`   | -        | `{}`    | HTTP headers to send to the internal callback.             |
-| **cb**             | `function` | Yes      | -       | A callback invoked with the `base64` data URI.             |
+| `options.maxWidth` | `number`   | -        | -       | Downscale the image to at most this width, keeping aspect. |
+| `options.maxHeight`| `number`   | -        | -       | Downscale the image to at most this height, keeping aspect.|
+| **cb**             | `function` | Yes      | -       | A callback invoked with the `base64` data URI, or `nil` if the capture failed. |
 
 Example:
 
@@ -103,7 +119,7 @@ sequenceDiagram
     Lua->>NUI: SendNUIMessage({ request })
     NUI->>Worker: postMessage({ request })
     Worker->>Worker: Render Screen to RT
-    Worker->>Worker: Read Pixels
+    Worker->>Worker: Snapshot Canvas
     Worker->>Worker: Image Compression
     Worker->>Server: fetch(POST multipart/form-data)
     Server-->>Worker: HTTP 200 (Response)
@@ -123,12 +139,15 @@ Arguments:
 | `options.quality`  | `number`   | -        | `0.92`  | The quality for lossy encoders (0.0 to 1.0).                         |
 | `options.headers`  | `object`   | -        | `{}`    | HTTP headers to include in the upload request.                       |
 | `options.fields`   | `object`   | -        | `{}`    | Additional form fields to include in the `multipart/form-data` body. |
-| **cb**             | `function` | Yes      | -       | A callback invoked with the remote server response.                  |
+| `options.maxWidth` | `number`   | -        | -       | Downscale the image to at most this width, keeping aspect ratio.     |
+| `options.maxHeight`| `number`   | -        | -       | Downscale the image to at most this height, keeping aspect ratio.    |
+| **cb**             | `function` | Yes      | -       | A callback invoked with the remote server response, or `nil` if the capture or upload failed. |
 
 Example:
 
 ```lua
 exports['screenshot-basic']:requestScreenshotUpload('https://discord.com/api/webhooks/...', 'files[]', function(responseText)
+    if not responseText then return end -- capture or upload failed
     local data = json.decode(responseText)
     TriggerEvent('chat:addMessage', { template = '<img src="{0}" style="max-width: 300px;" />', args = { data.attachments[1].url } })
 end)
@@ -151,10 +170,10 @@ sequenceDiagram
         Worker->>Worker: Render Frame (WebGL)
         Worker->>Worker: videoEncoder.encode(frame)
     end
-    NUI->>Worker: postMessage({ type: stop_video })
+    Worker->>Worker: duration elapsed
     Worker->>Worker: videoEncoder.flush()
     Worker->>Worker: muxer.finalize() (Blob)
-    Worker->>Server: fetch(POST multipart/form-data video.webm)
+    Worker->>Server: fetch(POST multipart/form-data video.webm / video.mp4)
     Server-->>Worker: HTTP 200 (Response)
     Worker-->>NUI: postMessage({ type: video_uploaded })
     NUI->>Lua: Trigger NUI Callback
@@ -168,10 +187,21 @@ Arguments:
 | **url**            | `string`   | Yes      | -       | The URL to a file upload handler.                                    |
 | **field**          | `string`   | Yes      | -       | The name for the form field to add the file to.                      |
 | **options**        | `object`   | -        | `{}`    | An object containing options.                                        |
-| `options.duration` | `number`   | -        | `5000`  | The duration of the recording in milliseconds.                       |
+| `options.duration` | `number`   | -        | `5000`  | The duration of the recording in milliseconds, at most `300000`.     |
+| `options.format`   | `string`   | -        | `'auto'`| The video format: `'auto'`, `'webm'` or `'mp4'`. See below.          |
+| `options.maxWidth` | `number`   | -        | -       | Downscale the video to at most this width, keeping aspect ratio.     |
+| `options.maxHeight`| `number`   | -        | `720`   | Downscale the video to at most this height, keeping aspect ratio.    |
 | `options.headers`  | `object`   | -        | `{}`    | HTTP headers to include in the upload request.                       |
 | `options.fields`   | `object`   | -        | `{}`    | Additional form fields to include in the `multipart/form-data` body. |
-| **cb**             | `function` | Yes      | -       | A callback invoked with the remote server response.                  |
+| **cb**             | `function` | Yes      | -       | A callback invoked with the remote server response, or `nil` if the capture or upload failed. |
+
+| `format`           | Records                                                                              |
+|:-------------------|:-------------------------------------------------------------------------------------|
+| `'auto'` (default) | MP4 (H.264) when the GPU can encode it, otherwise WebM. The lowest cost for the player. |
+| `'mp4'`            | MP4 (H.264), on the CPU if needed. WebM only if the client cannot encode H.264 at all. |
+| `'webm'`           | Always WebM: VP9 when the GPU can encode it, otherwise VP8.                          |
+
+With `'auto'` and `'mp4'` the upload endpoint must accept both formats. It can tell them apart by the file name (`video.mp4` / `video.webm`) or the content type. Use `'webm'` if it only accepts WebM. MP4 records at 2 Mbps and WebM at 1 Mbps.
 
 Example:
 
@@ -179,6 +209,7 @@ Example:
 exports['screenshot-basic']:requestRecordVideoUpload('https://discord.com/api/webhooks/...', 'files[]', {
     duration = 3000
 }, function(responseText)
+    if not responseText then return end -- capture or upload failed
     local data = json.decode(responseText)
     TriggerEvent('chat:addMessage', { template = '<video controls src="{0}" style="max-width: 300px;" />', args = { data.attachments[1].url } })
 end)

@@ -1,3 +1,29 @@
+# 1.3.0 - 29 Dec 2026
+
+- Fix a failed upload leaving the screenshot queue stuck, which silently dropped every later request until the resource restarted.
+- Release the screenshot queue as soon as the frame is captured, so encoding and uploading no longer delay the next screenshot.
+- Encode screenshots straight from the WebGL canvas with `convertToBlob` and remove the `readPixels` / `putImageData` round trip and its buffer pool.
+- Add `maxWidth` / `maxHeight` options to screenshots and video to downscale before encoding.
+- Video now records at most 720p by default (override with `maxHeight`), uses a VP9 level that matches the resolution, inserts a keyframe every 2 seconds instead of every second, and drops frames when the encoder falls behind.
+- Fix WebM files breaking after 65.5 seconds of recording, and EBML sizes of 127 / 16383 / 2097151 bytes being written as "unknown size".
+- Build each WebM cluster in one buffer instead of copying every frame several times.
+- Open the WebGL context at the first capture instead of when the resource starts, and shrink its canvas to 1x1 after about 10 seconds idle. The context stays open after that, so the next capture reuses it.
+- Wait up to 1 second for a game frame after opening the context and after an idle period, so the capture is not black.
+- Bind the game image once after the window stops resizing, instead of on every resize event.
+- Restore the WebGL pipeline after the browser restores a lost context.
+- **Behavior change:** the callback now receives `nil` when a screenshot or video fails (context lost, encoder error, no frame captured, upload error, or an upload longer than 2 minutes). Before, it was never called.
+- Create the capture canvas inside the worker, so draws are no longer sent to the page compositor.
+- Close every `VideoFrame` on error paths, stop feeding an encoder that has failed, and queue at most 5 frames for a slow encoder, so recording cannot fill up GPU memory.
+- Keep recording when capturing one frame fails, and keep the screenshot queue moving while the page is not rendering.
+- Use `https://` for the NUI callback URL.
+- Build the NUI callback URL from the resource name, so callbacks also work when the resource folder is renamed.
+- Downscale video frames on the GPU before encoding. The browser read every full-screen frame back to system memory and shrank it on the CPU.
+- **Behavior change:** add a `format` option to `requestRecordVideoUpload`, with `'auto'` as the default. It records MP4 (H.264) when the GPU can encode it, and WebM otherwise, to cost the player as little as possible. Set `format = 'webm'` if the upload endpoint only accepts WebM.
+- **Behavior change:** limit the memory a client can use. At most 4 screenshots are encoded or uploaded at once with 16 more waiting, and at most 2 videos record at once. Requests over a limit receive `nil` right away. Videos are cut at 5 minutes.
+- Close an encoder that does not finish within 10 seconds, and keep at most 4 downscale canvases.
+- Answer `nil` and release the Lua callback when the UI never answers, for example because it was not loaded yet.
+- WebM uses VP8 instead of VP9 when the GPU cannot encode VP9, which takes 35-50% less CPU time.
+
 # 1.2.1 - 24 Mar 2026
 
 - Improve FiveM export compatibility by correctly handling cases where `options` is omitted and the callback is passed in its place.
